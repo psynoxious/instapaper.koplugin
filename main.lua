@@ -21,6 +21,30 @@ local base64_encode = require("mime").b64
 local sha2 = require("ffi/sha2")
 
 --------------------------------------------------------------------
+-- Utility helpers
+--------------------------------------------------------------------
+
+local function find_executable(name)
+    local f = io.popen("which " .. name .. " 2>/dev/null")
+    if f then
+        local path = f:read("*l")
+        f:close()
+        if path and path ~= "" then return path end
+    end
+    local home = os.getenv("HOME") or ""
+    local candidates = {
+        "/usr/local/bin/" .. name,
+        "/usr/bin/" .. name,
+        home .. "/.local/bin/" .. name,
+    }
+    for _, p in ipairs(candidates) do
+        local fh = io.open(p, "r")
+        if fh then fh:close(); return p end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------
 -- OAuth 1.0a helpers
 --------------------------------------------------------------------
 
@@ -275,6 +299,19 @@ function Instapaper:addToMainMenu(menu_items)
                         end
                         self:showLoginDialog()
                     end
+                end,
+                separator = true,
+            },
+            {
+                text = _("YouTube Playlist → MP3"),
+                callback = function()
+                    self:showYouTubePlaylistDialog()
+                end,
+            },
+            {
+                text = _("Browse downloaded MP3s"),
+                callback = function()
+                    self:browseYouTubeMp3s()
                 end,
             },
         },
@@ -693,6 +730,155 @@ function Instapaper:starBookmark(bookmark_id)
         text = ok and _("Starred.") or T(_("Failed: %1"), body or ""),
         timeout = 2,
     })
+end
+
+--------------------------------------------------------------------
+-- YouTube Playlist → MP3
+--------------------------------------------------------------------
+
+function Instapaper:showYouTubePlaylistDialog(default_url)
+    self.yt_dialog = MultiInputDialog:new{
+        title = _("YouTube Playlist → MP3"),
+        fields = {
+            {
+                text = default_url or "",
+                hint = _("Playlist URL"),
+            },
+        },
+        buttons = {
+            {
+                {
+                    text = _("Cancel"),
+                    id = "close",
+                    callback = function()
+                        UIManager:close(self.yt_dialog)
+                    end,
+                },
+                {
+                    text = _("Download"),
+                    is_enter_default = true,
+                    callback = function()
+                        local fields = self.yt_dialog:getFields()
+                        local url = fields[1] and fields[1]:match("^%s*(.-)%s*$")
+                        UIManager:close(self.yt_dialog)
+                        if url and url ~= "" then
+                            self:downloadYouTubePlaylist(url)
+                        else
+                            UIManager:show(InfoMessage:new{
+                                text = _("Please enter a playlist URL."),
+                            })
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(self.yt_dialog)
+    self.yt_dialog:onShowKeyboard()
+end
+
+function Instapaper:downloadYouTubePlaylist(url)
+    local ytdlp = find_executable("yt-dlp") or find_executable("youtube-dl")
+    if not ytdlp then
+        UIManager:show(InfoMessage:new{
+            text = _("yt-dlp not found.\nInstall it: https://github.com/yt-dlp/yt-dlp\nor: pip install yt-dlp"),
+        })
+        return
+    end
+
+    local out_dir = DataStorage:getDataDir() .. "/youtube_mp3"
+    lfs.mkdir(out_dir)
+
+    UIManager:show(InfoMessage:new{
+        text = T(_("Downloading playlist as MP3…\nSaving to: %1\n\nThis may take several minutes."), out_dir),
+        timeout = 4,
+    })
+
+    local log_file = "/tmp/yt_dlp_log.txt"
+    local safe_url = url:gsub('"', '\\"')
+    local cmd = string.format(
+        '"%s" --no-warnings -x --audio-format mp3 --audio-quality 0'
+        .. ' --yes-playlist --ignore-errors'
+        .. ' -o "%s/%%(playlist_index)s - %%(title)s.%%(ext)s"'
+        .. ' "%s" > "%s" 2>&1',
+        ytdlp, out_dir, safe_url, log_file
+    )
+
+    local ret = os.execute(cmd)
+    local success = (ret == 0) or (ret == true)
+
+    local mp3_count = 0
+    for f in lfs.dir(out_dir) do
+        if f:match("%.mp3$") then mp3_count = mp3_count + 1 end
+    end
+
+    if success or mp3_count > 0 then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Done! %1 MP3 file(s) saved to:\n%2"), tostring(mp3_count), out_dir),
+        })
+    else
+        local err = _("Download failed.")
+        local fh = io.open(log_file, "r")
+        if fh then
+            local log = fh:read("*a") or ""
+            fh:close()
+            local lines = {}
+            for line in log:gmatch("[^\n]+") do
+                if #line > 0 then table.insert(lines, line) end
+            end
+            if #lines > 0 then
+                local tail = {}
+                for i = math.max(1, #lines - 2), #lines do
+                    table.insert(tail, lines[i])
+                end
+                err = table.concat(tail, "\n")
+            end
+        end
+        UIManager:show(InfoMessage:new{
+            text = T(_("Download failed:\n%1"), err),
+        })
+    end
+end
+
+function Instapaper:browseYouTubeMp3s()
+    local out_dir = DataStorage:getDataDir() .. "/youtube_mp3"
+    lfs.mkdir(out_dir)
+
+    local files = {}
+    for f in lfs.dir(out_dir) do
+        if f:match("%.mp3$") then table.insert(files, f) end
+    end
+    table.sort(files)
+
+    if #files == 0 then
+        UIManager:show(InfoMessage:new{
+            text = T(_("No MP3 files in:\n%1"), out_dir),
+        })
+        return
+    end
+
+    local items = {}
+    for _, filename in ipairs(files) do
+        local filepath = out_dir .. "/" .. filename
+        table.insert(items, {
+            text = filename:gsub("%.mp3$", ""),
+            callback = function()
+                local ReaderUI = require("apps/reader/readerui")
+                ReaderUI:showReader(filepath)
+            end,
+        })
+    end
+
+    local mp3_menu
+    mp3_menu = Menu:new{
+        title = T(_("YouTube MP3s (%1)"), tostring(#files)),
+        item_table = items,
+        is_borderless = true,
+        is_popout = false,
+        title_bar_fm_style = true,
+        close_callback = function() UIManager:close(mp3_menu) end,
+    }
+    UIManager:show(mp3_menu, "full")
 end
 
 return Instapaper
